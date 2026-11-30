@@ -12,7 +12,14 @@ from pydantic import BaseModel, Field
 
 from config import OUTPUT_DIR, WORK_DIR
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+DEFAULT_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+]
 CHUNK_DURATION_SEC = 900    # 15 minutes per LLM chunk
 CHUNK_OVERLAP_SEC = 60      # 1-minute overlap so clips near chunk edges aren't lost
 
@@ -35,12 +42,25 @@ class ClipBatch(BaseModel):
     clips: List[ClipCandidate]
 
 
+def get_model_chain() -> list[str]:
+    """Allow overriding with GEMINI_MODELS='m1,m2' or single GEMINI_MODEL='m1'."""
+    env_models = os.getenv("GEMINI_MODELS")
+    if env_models:
+        return [m.strip().removeprefix("models/") for m in env_models.split(",") if m.strip()]
+
+    single = os.getenv("GEMINI_MODEL")
+    if single:
+        clean = single.strip().removeprefix("models/")
+        return [clean] + [m for m in DEFAULT_MODELS if m != clean]
+
+    return DEFAULT_MODELS
+
+
 def chunk_segments(
     segments: list[dict],
     chunk_sec: float = CHUNK_DURATION_SEC,
     overlap_sec: float = CHUNK_OVERLAP_SEC,
 ) -> list[list[dict]]:
-    """Split transcript segments into overlapping time windows."""
     if not segments:
         return []
 
@@ -93,32 +113,44 @@ TRANSCRIPT:
 """
 
 
-def call_gemini_with_retry(
+def call_gemini_with_fallback(
     client: genai.Client,
     prompt: str,
-    model_name: str = GEMINI_MODEL,
-    max_retries: int = 3,
-) -> list[ClipCandidate]:
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ClipBatch,
-                    temperature=0.3,
-                ),
-            )
-            batch = ClipBatch.model_validate_json(response.text)
-            return batch.clips
-        except Exception as e:
-            if attempt == max_retries:
-                raise
-            wait_sec = 5 * (2 ** (attempt - 1))
-            print(f"[selector] Gemini error ({e}). Retrying in {wait_sec}s ({attempt}/{max_retries})...")
-            time.sleep(wait_sec)
-    return []
+    models: Optional[list[str]] = None,
+    max_retries_per_model: int = 2,
+) -> tuple[list[ClipCandidate], str]:
+    model_chain = models or get_model_chain()
+    last_error = None
+
+    for model_name in model_chain:
+        for attempt in range(1, max_retries_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ClipBatch,
+                        temperature=0.3,
+                    ),
+                )
+                batch = ClipBatch.model_validate_json(response.text)
+                return batch.clips, model_name
+            except Exception as e:
+                last_error = e
+                err_str = str(e)
+                is_transient = any(
+                    code in err_str for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+                )
+                if is_transient and attempt < max_retries_per_model:
+                    wait_sec = 4 * attempt
+                    print(f"[selector] {model_name} busy. Retrying in {wait_sec}s ({attempt}/{max_retries_per_model})...")
+                    time.sleep(wait_sec)
+                else:
+                    print(f"[selector] {model_name} failed ({err_str[:80]}...). Trying next model...")
+                    break
+
+    raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
 
 
 def snap_to_word_boundaries(
@@ -128,13 +160,10 @@ def snap_to_word_boundaries(
     total_duration: float,
     pad_sec: float = 0.15,
 ) -> tuple[float, float]:
-    """Snap LLM timestamps to the closest actual spoken words so cuts never chop speech."""
     if not words:
         return round(max(0.0, start_sec), 3), round(min(total_duration, end_sec), 3)
 
-    # First word starting at or near start_sec
     start_word = min(words, key=lambda w: abs(w["start"] - start_sec))
-    # Last word ending at or near end_sec
     end_word = min(words, key=lambda w: abs(w["end"] - end_sec))
 
     snapped_start = max(0.0, start_word["start"] - pad_sec)
@@ -166,7 +195,6 @@ def filter_and_rank_clips(
         s, e = snap_to_word_boundaries(c.start_sec, c.end_sec, words, total_duration)
         dur = round(e - s, 2)
 
-        # Allow slight tolerance around bounds after word snapping
         if dur < (min_sec - 5) or dur > (max_sec + 10):
             continue
 
@@ -176,10 +204,8 @@ def filter_and_rank_clips(
         item["duration_sec"] = dur
         valid.append(item)
 
-    # Sort best score first, then longer duration as tie-breaker
     valid.sort(key=lambda x: (x["viral_score"], x["duration_sec"]), reverse=True)
 
-    # Deduplicate overlapping clips (from chunk overlap or repeated picks)
     selected: list[dict] = []
     for cand in valid:
         if any(
@@ -191,7 +217,6 @@ def filter_and_rank_clips(
         if len(selected) >= max_clips:
             break
 
-    # Add 1-based clip_id for studio.py
     for idx, clip in enumerate(selected, 1):
         clip["clip_id"] = idx
 
@@ -229,7 +254,9 @@ def run_selector(
     total_duration = float(transcript.get("duration", 0.0))
 
     chunks = chunk_segments(segments)
-    print(f"[selector] Analyzing {len(segments)} segments across {len(chunks)} chunk(s) with {GEMINI_MODEL}...")
+    model_chain = get_model_chain()
+    print(f"[selector] Analyzing {len(segments)} segments across {len(chunks)} chunk(s)...")
+    print(f"[selector] Model chain: {' -> '.join(model_chain)}")
 
     client = genai.Client(api_key=api_key)
     all_candidates: list[ClipCandidate] = []
@@ -244,9 +271,9 @@ def run_selector(
             clips_per_chunk=clips_per_chunk,
             niche_hint=niche,
         )
-        batch = call_gemini_with_retry(client, prompt)
+        batch, used_model = call_gemini_with_fallback(client, prompt, models=model_chain)
+        print(f"[selector] Chunk {i} succeeded with {used_model} ({len(batch)} candidates).")
         all_candidates.extend(batch)
-        # Polite pause between chunks for Gemini free-tier RPM limits
         if i < len(chunks):
             time.sleep(2)
 
@@ -261,7 +288,6 @@ def run_selector(
 
     clips_path.write_text(json.dumps(final_clips, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Sync to exports folder in Drive
     export_dir = OUTPUT_DIR / job_id
     export_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(clips_path, export_dir / "clips.json")
