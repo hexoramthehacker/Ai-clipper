@@ -4,3 +4,6 @@ google-genai
 pydantic
 opencv-python-headless
 numpy
+gdown
+requests
+selenium
