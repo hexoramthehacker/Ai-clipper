@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -16,10 +17,47 @@ TARGET_W = 1080
 TARGET_H = 1920
 TARGET_RATIO = TARGET_W / TARGET_H  # 0.5625 (9:16)
 
+ASSETS_DIR = WORK_DIR.parent / "assets"
+YUNET_MODEL_PATH = ASSETS_DIR / "face_detection_yunet_2023mar.onnx"
+YUNET_URLS = [
+    "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+]
+
+FONT_DIR = ASSETS_DIR / "fonts"
+FONT_FILE_PATH = FONT_DIR / "Poppins-ExtraBold.ttf"
+FONT_NAME = "Poppins ExtraBold"
+FONT_URLS = [
+    "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-ExtraBold.ttf",
+]
+
+# Tokens Whisper splits off that should stay glued to the previous word
+ATTACH_PREFIXES = (",", ".", "!", "?", ":", ";", "'", "’", "%", "-")
+
 
 def slugify(text: str, max_len: int = 45) -> str:
     clean = re.sub(r"[^a-zA-Z0-9]+", "_", text.lower()).strip("_")
     return clean[:max_len] or "clip"
+
+
+def ensure_asset(dest_path: Path, urls: list[str], label: str) -> Optional[Path]:
+    """Download a lightweight asset once and cache it in Drive."""
+    if dest_path.exists() and dest_path.stat().st_size > 10_000:
+        return dest_path
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    for url in urls:
+        try:
+            print(f"[studio] Downloading {label}...")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(dest_path, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if dest_path.exists() and dest_path.stat().st_size > 10_000:
+                print(f"[studio] Cached {label} -> {dest_path}")
+                return dest_path
+        except Exception as e:
+            print(f"[studio] Failed downloading {label} from {url}: {e}")
+    return None
 
 
 def fmt_ass_time(seconds: float) -> str:
@@ -52,6 +90,61 @@ def get_video_info(video_path: Path) -> tuple[int, int, float]:
     return width, height, fps
 
 
+def _compute_hsv_hist(bgr_frame: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    return hist
+
+
+def _detect_primary_face_x(
+    small_bgr: np.ndarray,
+    scale: float,
+    src_w: int,
+    crop_w: int,
+    yunet: Optional[object],
+    haar: Optional[cv2.CascadeClassifier],
+) -> Optional[int]:
+    """Return crop_x centered on the strongest foreground face, or None."""
+    max_x = max(0, src_w - crop_w)
+    inv_scale = 1.0 / scale if scale < 1.0 else 1.0
+    h, w = small_bgr.shape[:2]
+
+    if yunet is not None:
+        yunet.setInputSize((w, h))
+        _, faces = yunet.detect(small_bgr)
+        if faces is None or len(faces) == 0:
+            return None
+
+        best_score = -1.0
+        best_cx = None
+        for face in faces:
+            fx, fy, fw, fh = float(face[0]), float(face[1]), float(face[2]), float(face[3])
+            conf = float(face[-1])
+            if fw < 18 or fh < 18 or conf < 0.72:
+                continue
+            # Prefer large foreground faces with strong confidence
+            rank_score = (fw * fh) * (conf ** 2)
+            if rank_score > best_score:
+                best_score = rank_score
+                best_cx = (fx + fw / 2.0) * inv_scale
+
+        if best_cx is None:
+            return None
+        return max(0, min(max_x, int(round(best_cx - crop_w / 2.0))))
+
+    if haar is not None:
+        gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+        faces = haar.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=6, minSize=(36, 36))
+        if len(faces) == 0:
+            return None
+        fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+        cx = (fx + fw / 2.0) * inv_scale
+        return max(0, min(max_x, int(round(cx - crop_w / 2.0))))
+
+    return None
+
+
 def detect_crop_segments(
     video_path: Path,
     start_sec: float,
@@ -59,26 +152,46 @@ def detect_crop_segments(
     src_w: int,
     src_h: int,
     crop_w: int,
-    sample_interval: float = 0.5,
+    sample_interval: float = 0.25,
 ) -> list[tuple[float, int]]:
     """
-    Sample frames across [start_sec, end_sec], track primary face X-center,
-    and return stabilized (relative_time_sec, crop_x) segments.
+    Segment the clip into camera shots, run YuNet face detection,
+    and lock each shot to a rock-solid median speaker X-center.
     """
     max_x = max(0, src_w - crop_w)
     default_x = max_x // 2
     if max_x == 0:
         return [(0.0, 0)]
 
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(cascade_path)
+    # Load YuNet neural detector (with Haar fallback only if offline & uncached)
+    yunet = None
+    haar = None
+    model_file = ensure_asset(YUNET_MODEL_PATH, YUNET_URLS, "YuNet face detector")
+    if model_file is not None and hasattr(cv2, "FaceDetectorYN"):
+        try:
+            yunet = cv2.FaceDetectorYN.create(
+                str(model_file),
+                "",
+                (320, 320),
+                score_threshold=0.72,
+                nms_threshold=0.3,
+                top_k=20,
+            )
+        except Exception as e:
+            print(f"[studio] YuNet init failed ({e}); falling back to Haar cascade.")
+
+    if yunet is None:
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+        haar = cv2.CascadeClassifier(cascade_path)
 
     cap = cv2.VideoCapture(str(video_path))
     duration = max(0.1, end_sec - start_sec)
 
-    raw_samples: list[tuple[float, int, bool]] = []
+    # 1. Sample frames and group into shots by HSV scene-cut correlation
+    shots: list[list[tuple[float, Optional[int]]]] = []
+    current_shot: list[tuple[float, Optional[int]]] = []
     prev_hist = None
-    last_x = default_x
+    last_cut_t = -99.0
 
     t = 0.0
     while t < duration:
@@ -88,72 +201,85 @@ def detect_crop_segments(
             t += sample_interval
             continue
 
-        # Downscale for fast detection & scene-cut check
         scale = 480.0 / max(src_w, 1)
         small = cv2.resize(frame, (0, 0), fx=scale, fy=scale) if scale < 1.0 else frame
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-        # Scene-cut detection via grayscale histogram correlation
-        hist = cv2.calcHist([gray], [0], None, [32], [0, 256])
-        cv2.normalize(hist, hist)
+        hist = _compute_hsv_hist(small)
         is_cut = False
         if prev_hist is not None:
             corr = cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL)
-            if corr < 0.65:
+            if corr < 0.58 and (t - last_cut_t) >= 0.6:
                 is_cut = True
+                last_cut_t = t
         prev_hist = hist
 
-        faces = face_cascade.detectMultiScale(
-            gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
-        )
+        face_x = _detect_primary_face_x(small, scale, src_w, crop_w, yunet, haar)
 
-        if len(faces) > 0:
-            # Pick the largest face (usually active/foreground speaker)
-            fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
-            center_x_small = fx + fw / 2.0
-            center_x_src = center_x_small / (scale if scale < 1.0 else 1.0)
-            crop_x = int(round(center_x_src - crop_w / 2.0))
-            crop_x = max(0, min(max_x, crop_x))
-            last_x = crop_x
-        elif is_cut:
-            # On a hard cut with no face detected, re-center cleanly
-            last_x = default_x
+        if is_cut and current_shot:
+            shots.append(current_shot)
+            current_shot = [(round(t, 2), face_x)]
+        else:
+            current_shot.append((round(t, 2), face_x))
 
-        raw_samples.append((round(t, 2), last_x, is_cut))
         t += sample_interval
 
     cap.release()
+    if current_shot:
+        shots.append(current_shot)
 
-    if not raw_samples:
+    if not shots:
         return [(0.0, default_x)]
 
-    # Group consecutive samples into stable camera segments (deadband prevents micro-jitter)
-    deadband = max(40, int(crop_w * 0.14))
+    # 2. Lock each shot to a steady X (only split inside a shot if speaker genuinely moves far)
+    drift_threshold = max(90, int(crop_w * 0.28))
     segments: list[tuple[float, int]] = []
-    group_start = raw_samples[0][0]
-    group_xs = [raw_samples[0][1]]
 
-    for rel_t, x_val, is_cut in raw_samples[1:]:
-        current_med = int(np.median(group_xs))
-        if is_cut or abs(x_val - current_med) > deadband:
-            segments.append((group_start, current_med))
-            group_start = rel_t
-            group_xs = [x_val]
+    for shot in shots:
+        shot_start = shot[0][0]
+        detected = [(ts, x) for ts, x in shot if x is not None]
+
+        if not detected:
+            # B-roll / hands / cash shot with no faces -> clean center crop
+            segments.append((shot_start, default_x))
+            continue
+
+        xs = [x for _, x in detected]
+        p10, p90 = np.percentile(xs, [10, 90])
+
+        if (p90 - p10) <= drift_threshold or len(detected) < 6:
+            # Speaker stays in the same area -> lock entire shot to one solid median X
+            segments.append((shot_start, int(round(float(np.median(xs))))))
         else:
-            group_xs.append(x_val)
+            # Genuine pan/walk within one long shot -> require 3 consecutive samples to shift
+            active_xs = [detected[0][1]]
+            active_start = shot_start
+            pending: list[tuple[float, int]] = []
 
-    segments.append((group_start, int(np.median(group_xs))))
+            for ts, x in detected[1:]:
+                med = int(round(float(np.median(active_xs))))
+                if abs(x - med) > drift_threshold:
+                    pending.append((ts, x))
+                    if len(pending) >= 3:
+                        segments.append((active_start, med))
+                        active_start = pending[0][0]
+                        active_xs = [px for _, px in pending]
+                        pending = []
+                else:
+                    pending = []
+                    active_xs.append(x)
 
-    # Merge tiny segments that ended up at nearly the same X
+            segments.append((active_start, int(round(float(np.median(active_xs))))))
+
+    # 3. Merge adjacent segments that ended up close to the same X
+    merge_gap = max(45, int(crop_w * 0.12))
     merged: list[tuple[float, int]] = [segments[0]]
     for seg_t, seg_x in segments[1:]:
-        if abs(seg_x - merged[-1][1]) < deadband // 2:
+        if abs(seg_x - merged[-1][1]) < merge_gap:
             continue
         merged.append((seg_t, seg_x))
 
-    # Cap segment count so the FFmpeg expression stays compact
-    if len(merged) > 25:
-        step = max(1, len(merged) // 25)
+    if len(merged) > 20:
+        step = max(1, len(merged) // 20)
         merged = merged[::step]
 
     return merged
@@ -172,47 +298,55 @@ def build_crop_x_expr(segments: list[tuple[float, int]]) -> str:
     return expr
 
 
+def _clean_and_merge_words(
+    words: list[dict], clip_start: float, clip_end: float
+) -> list[dict]:
+    """Filter words cleanly by midpoint and rejoin split tokens like '$100' + ',000'."""
+    clip_dur = max(0.05, clip_end - clip_start)
+    filtered: list[dict] = []
+
+    for w in words:
+        w_start = float(w["start"])
+        w_end = float(w["end"])
+        midpoint = (w_start + w_end) / 2.0
+
+        # Strict midpoint check stops stray words bleeding in at 0:00 or flashing on last frame
+        if midpoint < clip_start or midpoint > clip_end:
+            continue
+
+        token = escape_ass_text(str(w["word"]))
+        if not token:
+            continue
+
+        rel_start = max(0.0, w_start - clip_start)
+        rel_end = min(clip_dur, w_end - clip_start)
+        if rel_end <= rel_start:
+            continue
+
+        # Glue punctuation/numeric suffixes (',000', "'s", "n't", '%') onto the prior word
+        is_suffix = token.startswith(ATTACH_PREFIXES) or token.lower() in {"n't", "'re", "'ve", "'ll", "'m", "'d", "'s"}
+        if filtered and is_suffix and (rel_start - filtered[-1]["end"]) < 0.25:
+            filtered[-1]["word"] += token
+            filtered[-1]["end"] = max(filtered[-1]["end"], rel_end)
+        else:
+            filtered.append({"start": rel_start, "end": rel_end, "word": token})
+
+    return filtered
+
+
 def build_ass_subtitles(
     words: list[dict],
     clip_start: float,
     clip_end: float,
     ass_path: Path,
+    font_name: str,
     hook_text: Optional[str] = None,
+    include_captions: bool = True,
     words_per_group: int = 3,
     max_chars_per_group: int = 18,
 ) -> None:
-    """Generate a vertical 1080x1920 .ass file with word-by-word yellow highlighting + hook banner."""
-    clip_words = []
-    for w in words:
-        w_start = float(w["start"])
-        w_end = float(w["end"])
-        if w_end <= clip_start or w_start >= clip_end:
-            continue
-        rel_start = max(0.0, w_start - clip_start)
-        rel_end = min(clip_end - clip_start, w_end - clip_start)
-        token = escape_ass_text(str(w["word"]))
-        if token and rel_end > rel_start:
-            clip_words.append({"start": rel_start, "end": rel_end, "word": token})
-
-    # Group words into punchy 2-3 word chunks
-    groups: list[list[dict]] = []
-    current: list[dict] = []
-    for w in clip_words:
-        prospective_len = sum(len(x["word"]) + 1 for x in current) + len(w["word"])
-        gap = (w["start"] - current[-1]["end"]) if current else 0.0
-        if current and (
-            len(current) >= words_per_group
-            or prospective_len > max_chars_per_group
-            or gap > 0.6
-        ):
-            groups.append(current)
-            current = [w]
-        else:
-            current.append(w)
-    if current:
-        groups.append(current)
-
-    header = """[Script Info]
+    """Generate a vertical 1080x1920 .ass file with pop word-highlighting + hook banner."""
+    header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
@@ -220,8 +354,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,DejaVu Sans,78,&H00FFFFFF,&H0000FFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,420,1
-Style: Hook,DejaVu Sans,64,&H0000FFFF,&H00FFFFFF,&H00000000,&HC0000000,-1,0,0,0,100,100,0,0,3,14,0,8,80,80,220,1
+Style: Caption,{font_name},84,&H00FFFFFF,&H0000FFFF,&H00000000,&H96000000,0,0,0,0,100,100,1,0,1,8,4,2,65,65,420,1
+Style: Hook,{font_name},62,&H0000FFFF,&H00FFFFFF,&H00000000,&HB4000000,0,0,0,0,100,100,1,0,3,16,0,8,80,80,230,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -229,7 +363,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     events: list[str] = []
 
-    # Optional opening 3-second hook banner at top
     if hook_text:
         clean_hook = escape_ass_text(hook_text).upper()
         hook_end = min(3.2, max(1.5, clip_end - clip_start))
@@ -237,29 +370,51 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"Dialogue: 1,{fmt_ass_time(0.0)},{fmt_ass_time(hook_end)},Hook,,0,0,0,,{clean_hook}"
         )
 
-    # Word-highlighted caption lines (yellow active word, white surrounding words)
-    for grp in groups:
-        for active_idx, active_word in enumerate(grp):
-            seg_start = active_word["start"]
-            # Hold highlight until the next word in the group starts (prevents flicker)
-            if active_idx + 1 < len(grp):
-                seg_end = max(active_word["end"], grp[active_idx + 1]["start"])
+    if include_captions:
+        clip_words = _clean_and_merge_words(words, clip_start, clip_end)
+
+        groups: list[list[dict]] = []
+        current: list[dict] = []
+        for w in clip_words:
+            prospective_len = sum(len(x["word"]) + 1 for x in current) + len(w["word"])
+            gap = (w["start"] - current[-1]["end"]) if current else 0.0
+            if current and (
+                len(current) >= words_per_group
+                or prospective_len > max_chars_per_group
+                or gap > 0.55
+            ):
+                groups.append(current)
+                current = [w]
             else:
-                seg_end = active_word["end"]
+                current.append(w)
+        if current:
+            groups.append(current)
 
-            parts = []
-            for idx, w in enumerate(grp):
-                txt = w["word"].upper()
-                if idx == active_idx:
-                    # Bright yellow + subtle 108% pop on active word
-                    parts.append(r"{\c&H0000FFFF&\fscx108\fscy108}" + txt + r"{\c&H00FFFFFF&\fscx100\fscy100}")
+        for grp in groups:
+            for active_idx, active_word in enumerate(grp):
+                seg_start = active_word["start"]
+                if active_idx + 1 < len(grp):
+                    seg_end = max(active_word["end"], grp[active_idx + 1]["start"])
                 else:
-                    parts.append(txt)
+                    seg_end = active_word["end"]
 
-            line_text = " ".join(parts)
-            events.append(
-                f"Dialogue: 0,{fmt_ass_time(seg_start)},{fmt_ass_time(seg_end)},Caption,,0,0,0,,{line_text}"
-            )
+                parts = []
+                for idx, w in enumerate(grp):
+                    txt = w["word"].upper()
+                    if idx == active_idx:
+                        # Bright yellow + snappy 65ms pop animation on the active word
+                        parts.append(
+                            r"{\c&H0000FFFF&\fscx100\fscy100\t(0,65,\fscx110\fscy110)\t(65,140,\fscx103\fscy103)}"
+                            + txt
+                            + r"{\c&H00FFFFFF&\fscx100\fscy100}"
+                        )
+                    else:
+                        parts.append(txt)
+
+                line_text = " ".join(parts)
+                events.append(
+                    f"Dialogue: 0,{fmt_ass_time(seg_start)},{fmt_ass_time(seg_end)},Caption,,0,0,0,,{line_text}"
+                )
 
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
@@ -272,6 +427,7 @@ def run_ffmpeg_render(
     tmp_dir: Path,
     output_filename: str,
     use_nvenc: bool,
+    loudnorm: bool = True,
 ) -> Path:
     out_path = tmp_dir / output_filename
     base_cmd = [
@@ -290,7 +446,12 @@ def run_ffmpeg_render(
     else:
         v_codec = ["-c:v", "libx264", "-preset", "fast", "-crf", "20"]
 
+    audio_cmd = []
+    if loudnorm:
+        audio_cmd = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
+
     tail_cmd = [
+        *audio_cmd,
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
@@ -298,7 +459,6 @@ def run_ffmpeg_render(
         str(out_path),
     ]
 
-    # Run inside tmp_dir so ass=captions.ass needs zero path/colon escaping on Windows or Linux
     result = subprocess.run(
         base_cmd + v_codec + tail_cmd,
         cwd=str(tmp_dir),
@@ -309,9 +469,16 @@ def run_ffmpeg_render(
 
     if result.returncode != 0:
         if use_nvenc:
-            print("[studio] NVENC unavailable in this runtime; falling back to libx264 CPU...")
+            print("[studio] NVENC unavailable; falling back to libx264 CPU...")
             return run_ffmpeg_render(
-                video_path, start_sec, duration_sec, vf_filter, tmp_dir, output_filename, use_nvenc=False
+                video_path,
+                start_sec,
+                duration_sec,
+                vf_filter,
+                tmp_dir,
+                output_filename,
+                use_nvenc=False,
+                loudnorm=loudnorm,
             )
         raise RuntimeError(f"FFmpeg render failed:\n{result.stderr[-1500:]}")
 
@@ -325,7 +492,10 @@ def render_clip(
     export_dir: Path,
     src_w: int,
     src_h: int,
+    font_file: Optional[Path],
     show_hook: bool = True,
+    show_captions: bool = True,
+    loudnorm: bool = True,
     force: bool = False,
 ) -> Path:
     clip_id = int(clip["clip_id"])
@@ -352,7 +522,7 @@ def render_clip(
         segments = detect_crop_segments(video_path, start_sec, end_sec, src_w, src_h, crop_w)
         crop_x_expr = build_crop_x_expr(segments)
         crop_filter = f"crop={crop_w}:{crop_h}:'{crop_x_expr}':0"
-        print(f"[studio] Face tracker locked {len(segments)} camera position(s).")
+        print(f"[studio] YuNet locked {len(segments)} stable camera shot(s): {segments}")
     else:
         crop_w = src_w - (src_w % 2)
         crop_h = min(src_h, int(round(crop_w / TARGET_RATIO)))
@@ -362,16 +532,30 @@ def render_clip(
 
     with tempfile.TemporaryDirectory(prefix=f"studio_c{clip_id}_") as tmp:
         tmp_dir = Path(tmp)
-        ass_path = tmp_dir / "captions.ass"
-        build_ass_subtitles(
-            words=words,
-            clip_start=start_sec,
-            clip_end=end_sec,
-            ass_path=ass_path,
-            hook_text=clip.get("hook_text") if show_hook else None,
-        )
+        vf_parts = [crop_filter, f"scale={TARGET_W}:{TARGET_H}:flags=lanczos"]
 
-        vf_filter = f"{crop_filter},scale={TARGET_W}:{TARGET_H}:flags=lanczos,ass=captions.ass"
+        if show_captions or show_hook:
+            ass_path = tmp_dir / "captions.ass"
+            active_font = FONT_NAME if font_file else "Sans"
+            build_ass_subtitles(
+                words=words,
+                clip_start=start_sec,
+                clip_end=end_sec,
+                ass_path=ass_path,
+                font_name=active_font,
+                hook_text=clip.get("hook_text") if show_hook else None,
+                include_captions=show_captions,
+            )
+
+            if font_file and font_file.exists():
+                local_fonts = tmp_dir / "fonts"
+                local_fonts.mkdir(exist_ok=True)
+                shutil.copy2(font_file, local_fonts / font_file.name)
+                vf_parts.append("ass=captions.ass:fontsdir=fonts")
+            else:
+                vf_parts.append("ass=captions.ass")
+
+        vf_filter = ",".join(vf_parts)
         rendered_tmp = run_ffmpeg_render(
             video_path=video_path,
             start_sec=start_sec,
@@ -380,11 +564,11 @@ def render_clip(
             tmp_dir=tmp_dir,
             output_filename=filename,
             use_nvenc=True,
+            loudnorm=loudnorm,
         )
 
         shutil.copy2(rendered_tmp, final_path)
 
-    # Save ready-to-paste upload metadata alongside the clip
     meta_path = export_dir / f"clip_{clip_id:02d}_post.txt"
     hashtags = " ".join(
         h if h.startswith("#") else f"#{h}" for h in clip.get("hashtags", [])
@@ -408,6 +592,8 @@ def run_studio(
     job_id: str,
     clip_ids: Optional[list[int]] = None,
     show_hook: bool = True,
+    show_captions: bool = True,
+    loudnorm: bool = True,
     force: bool = False,
 ) -> list[Path]:
     job_dir = WORK_DIR / job_id
@@ -428,6 +614,7 @@ def run_studio(
         if not clips:
             raise ValueError(f"No clips matched --clips {clip_ids}")
 
+    font_file = ensure_asset(FONT_FILE_PATH, FONT_URLS, "Poppins ExtraBold font")
     src_w, src_h, _ = get_video_info(video_path)
     export_dir = OUTPUT_DIR / job_id
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -443,7 +630,10 @@ def run_studio(
             export_dir=export_dir,
             src_w=src_w,
             src_h=src_h,
+            font_file=font_file,
             show_hook=show_hook,
+            show_captions=show_captions,
+            loudnorm=loudnorm,
             force=force,
         )
         exported.append(out)
@@ -453,16 +643,18 @@ def run_studio(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Render 9:16 face-tracked vertical clips with captions.")
+    parser = argparse.ArgumentParser(description="Render 9:16 YuNet face-tracked vertical clips with captions.")
     parser.add_argument("--job-id", required=True, help="Job folder name inside WORK_DIR")
     parser.add_argument(
         "--clips",
         type=int,
         nargs="+",
         default=None,
-        help="Optional specific clip IDs to render (e.g. --clips 1 3)",
+        help="Optional specific clip IDs to render (e.g. --clips 2)",
     )
     parser.add_argument("--no-hook", action="store_true", help="Disable the 3-second top hook banner")
+    parser.add_argument("--no-captions", action="store_true", help="Skip burning word captions (useful if source already has subs)")
+    parser.add_argument("--no-loudnorm", action="store_true", help="Disable -14 LUFS audio normalization")
     parser.add_argument("--force", action="store_true", help="Re-render clips even if MP4 already exists")
     args = parser.parse_args()
 
@@ -470,5 +662,7 @@ if __name__ == "__main__":
         job_id=args.job_id,
         clip_ids=args.clips,
         show_hook=not args.no_hook,
+        show_captions=not args.no_captions,
+        loudnorm=not args.no_loudnorm,
         force=args.force,
     )
