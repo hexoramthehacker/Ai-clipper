@@ -1,0 +1,6 @@
+yt-dlp
+faster-whisper
+google-genai
+pydantic
+opencv-python-headless
+numpy
