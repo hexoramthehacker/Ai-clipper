@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from typing import List, Literal, Optional
 
+from google.genai import types
 from pydantic import BaseModel, Field, field_validator
 
 from config import OUTPUT_DIR, WORK_DIR
@@ -13,7 +14,10 @@ from selector import (
     extract_json_payload,
     init_clients,
 )
-from google.genai import types
+
+VALID_ACTIONS = {"keep", "trim", "speed_ramp"}
+VALID_ZOOM_STYLES = {"static", "snap_in", "punch_in", "slow_push"}
+VALID_SFX = {"none", "whoosh", "pop", "riser"}
 
 
 class SegmentDirection(BaseModel):
@@ -22,10 +26,10 @@ class SegmentDirection(BaseModel):
         description="keep = normal play; trim = cut dead air (pauses only); speed_ramp = accelerate silent B-roll"
     )
     speed: float = Field(default=1.0, ge=1.0, le=1.6, description="Playback speed (1.0 for speech, 1.25-1.5 for B-roll ramps)")
-    zoom: float = Field(default=1.0, ge=1.0, le=1.22, description="Crop zoom factor (1.0 = normal, 1.10-1.16 = emphasis punch-in)")
-    zoom_style: Literal["static", "punch_in", "slow_push"] = Field(
+    zoom: float = Field(default=1.0, ge=1.0, le=1.22, description="Crop zoom factor (1.0 = normal, 1.10-1.16 = emphasis zoom)")
+    zoom_style: Literal["static", "snap_in", "punch_in", "slow_push"] = Field(
         default="static",
-        description="static = locked; punch_in = instant scale cut; slow_push = subtle creep-in",
+        description="static = locked; snap_in = fast 0.35s opening/accent zoom burst; punch_in = instant scale cut; slow_push = steady creep-in",
     )
     sfx: Literal["none", "whoosh", "pop", "riser"] = Field(
         default="none",
@@ -37,19 +41,19 @@ class SegmentDirection(BaseModel):
     @classmethod
     def norm_action(cls, v: str) -> str:
         val = str(v).strip().lower()
-        return val if val in {"keep", "trim", "speed_ramp"} else "keep"
+        return val if val in VALID_ACTIONS else "keep"
 
     @field_validator("zoom_style", mode="before")
     @classmethod
     def norm_zoom_style(cls, v: str) -> str:
         val = str(v).strip().lower()
-        return val if val in {"static", "punch_in", "slow_push"} else "static"
+        return val if val in VALID_ZOOM_STYLES else "static"
 
     @field_validator("sfx", mode="before")
     @classmethod
     def norm_sfx(cls, v: str) -> str:
         val = str(v).strip().lower()
-        return val if val in {"none", "whoosh", "pop", "riser"} else "none"
+        return val if val in VALID_SFX else "none"
 
 
 class ClipEditPlan(BaseModel):
@@ -63,10 +67,7 @@ def segment_clip_timeline(
     min_pause_sec: float = 0.42,
     max_phrase_sec: float = 4.0,
 ) -> list[dict]:
-    """
-    Break [clip_start, clip_end] into exact word-aligned speech phrases and silent gaps.
-    Python owns every timestamp so cuts never slice mid-word.
-    """
+    """Break [clip_start, clip_end] into exact word-aligned speech phrases and silent gaps."""
     clip_dur = round(max(0.1, clip_end - clip_start), 3)
     clip_words = []
     for w in words:
@@ -95,7 +96,6 @@ def segment_clip_timeline(
     raw_blocks: list[dict] = []
     cursor = 0.0
 
-    # Leading silence before first word
     if clip_words[0]["start"] >= min_pause_sec:
         raw_blocks.append({
             "kind": "broll" if clip_words[0]["start"] >= 1.5 else "pause",
@@ -149,7 +149,6 @@ def segment_clip_timeline(
 
     flush_phrase(phrase_start, phrase_words)
 
-    # Trailing silence after final word
     last_end = raw_blocks[-1]["src_end"]
     if clip_dur - last_end >= min_pause_sec:
         raw_blocks.append({
@@ -161,7 +160,6 @@ def segment_clip_timeline(
     else:
         raw_blocks[-1]["src_end"] = clip_dur
 
-    # Close any sub-threshold micro-gaps between adjacent speech blocks so timeline is seamless
     for i in range(len(raw_blocks) - 1):
         if raw_blocks[i]["src_end"] < raw_blocks[i + 1]["src_start"]:
             raw_blocks[i]["src_end"] = raw_blocks[i + 1]["src_start"]
@@ -184,12 +182,12 @@ def build_director_prompt(clip: dict, blocks: list[dict], pace_mode: str, includ
 - Trim dead-air [PAUSE] blocks (action="trim") to eliminate awkward silences and tighten energy.
 - Never trim [SPEECH] blocks.
 - For [B-ROLL / ACTION] blocks over 1.8s, use action="speed_ramp" with speed=1.35 to keep momentum high.
-- Alternate zoom levels naturally across [SPEECH] blocks: start at 1.0, punch in (zoom=1.12 to 1.15, zoom_style="punch_in") on emotional hooks, bold numbers, or punchlines, then reset to 1.0 on the next beat. Do NOT punch in on two consecutive blocks."""
+- Alternate visual energy every 3-4 seconds: pair normal 1.0 shots with zoom=1.12 to 1.16 (punch_in or snap_in) on emotional hooks, big numbers, and punchlines."""
     else:
         mode_rules = """PACING MODE: CINEMATIC (Music-Backed Ad / Scripted Vlog / Narrative)
-- PROTECT MUSIC FLOW: Do NOT use action="trim" on short [PAUSE] blocks (cutting audio mid-beat ruins background music). Use action="keep" on pauses.
-- For long silent [B-ROLL / ACTION] montages over 2.5s, you MAY use action="speed_ramp" (speed=1.25 to 1.35) only if it tightens a slow transition; otherwise action="keep".
-- Create pacing primarily through VISUAL RHYTHM: alternate zoom=1.0 (static/slow_push) with crisp zoom=1.10 to 1.14 (zoom_style="punch_in") on key reveal lines, jokes, and emphasis beats. Never stack two identical punch-ins back to back."""
+- PROTECT MUSIC FLOW: Do NOT use action="trim" on [PAUSE] blocks (cutting audio mid-beat ruins background music). Keep pauses intact.
+- For long silent [B-ROLL / ACTION] montages over 2.5s, use action="speed_ramp" (speed=1.30 to 1.40) to eliminate mid-clip drag.
+- Build pacing through VISUAL RHYTHM: snap_in on Block #1, reset to 1.0 on Block #2, then drop crisp punch_in cuts (1.12-1.15) on key lines, jokes, or brand reveals."""
 
     schema_block = ""
     if include_schema:
@@ -197,7 +195,7 @@ def build_director_prompt(clip: dict, blocks: list[dict], pace_mode: str, includ
 Return ONLY valid JSON matching:
 {
   "directions": [
-    {"block_id": 1, "action": "keep", "speed": 1.0, "zoom": 1.0, "zoom_style": "slow_push", "sfx": "whoosh", "reason": "Strong opening push"}
+    {"block_id": 1, "action": "keep", "speed": 1.0, "zoom": 1.14, "zoom_style": "snap_in", "sfx": "whoosh", "reason": "Immediate opening movement prevents static scroll-past"}
   ]
 }"""
 
@@ -208,12 +206,17 @@ CLIP TITLE: {clip.get('title', '')}
 HOOK: {clip.get('hook_text', '')}
 MOOD: {clip.get('mood', 'epic')}
 
+MANDATORY OPENING HOOK RULE (0-2 SECONDS):
+- Block #1 MUST NEVER be static. Always open Block #1 with zoom_style="snap_in" (zoom=1.12 to 1.16) and sfx="whoosh" so the viewer sees immediate kinetic camera movement in the first half-second.
+- Reset Block #2 to zoom=1.0 (static or slow_push) so the opening snap has contrast.
+
 {mode_rules}
 
 GENERAL RULES:
 - Speech blocks MUST always have action="keep" and speed=1.0.
-- Use sfx sparingly (max 2-3 cues per clip): "whoosh" on block 1 or major B-roll transition, "pop" on a sharp punch-in reveal, "riser" right before a big payoff.
-- Keep zoom between 1.0 and 1.16.
+- Do NOT stack two punch_in or snap_in blocks back-to-back—always alternate with 1.0 normal framing.
+- Use sfx sparingly (max 2-3 cues per clip): "whoosh" on Block #1 or a B-roll speed ramp, "pop" on a punchline reveal, "riser" before a climax.
+- Keep zoom between 1.0 and 1.18.
 {schema_block}
 
 TIMELINE BLOCKS:
@@ -276,7 +279,7 @@ def compile_edl_segments(blocks: list[dict], directions: list[SegmentDirection],
     edl: list[dict] = []
     out_cursor = 0.0
 
-    for b in blocks:
+    for idx, b in enumerate(blocks):
         d = dir_map.get(b["block_id"])
         action = d.action if d else "keep"
         speed = float(d.speed) if d else 1.0
@@ -285,7 +288,15 @@ def compile_edl_segments(blocks: list[dict], directions: list[SegmentDirection],
         sfx = d.sfx if d else "none"
         reason = d.reason if d else ""
 
-        # Hard safety guardrails so LLM can never break speech or ruin music
+        # Hard opening hook guardrail: Block #1 is never allowed to be static
+        if idx == 0 and (zoom_style == "static" or zoom <= 1.03):
+            zoom_style = "snap_in"
+            zoom = max(zoom, 1.14)
+            if sfx == "none":
+                sfx = "whoosh"
+            if not reason:
+                reason = "Auto opening snap-zoom for immediate 0-2s motion"
+
         if b["kind"] == "speech":
             action = "keep"
             speed = 1.0
@@ -294,7 +305,6 @@ def compile_edl_segments(blocks: list[dict], directions: list[SegmentDirection],
                 action = "keep"
                 speed = 1.0
             elif action == "trim":
-                # Keep a 0.08s natural breath instead of a robotic zero-frame splice
                 breath_end = min(b["src_end"], round(b["src_start"] + 0.08, 3))
                 b = {**b, "src_end": breath_end, "duration": round(breath_end - b["src_start"], 3)}
                 action = "keep"
@@ -376,10 +386,10 @@ def run_director(
 
         orig_dur = round(float(clip["end_sec"]) - float(clip["start_sec"]), 2)
         new_dur = round(edl[-1]["out_end"], 2) if edl else orig_dur
-        zooms = sum(1 for s in edl if s["zoom"] > 1.02)
+        zooms = sum(1 for s in edl if s["zoom"] > 1.02 or s["zoom_style"] != "static")
         ramps = sum(1 for s in edl if s["speed"] > 1.05)
 
-        print(f"[director] Clip #{cid} planned via {used}: {orig_dur}s -> {new_dur}s | {zooms} zoom beats | {ramps} speed ramps")
+        print(f"[director] Clip #{cid} planned via {used}: {orig_dur}s -> {new_dur}s | {zooms} motion beats | {ramps} speed ramps")
         full_plan["clips"][str(cid)] = {
             "clip_id": cid,
             "pace_mode": pace_mode,
