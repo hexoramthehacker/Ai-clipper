@@ -2,8 +2,10 @@ import argparse
 import gc
 import json
 import subprocess
+import wave
 from pathlib import Path
 
+import numpy as np
 import torch
 from faster_whisper import WhisperModel
 
@@ -25,7 +27,7 @@ def download_video(url: str, video_path: Path) -> None:
         cmd.extend(["--cookies", str(COOKIES_PATH)])
     cmd.append(url)
 
-    print(f"[ingest] Downloading video...")
+    print("[ingest] Downloading video...")
     subprocess.run(cmd, check=True)
 
 
@@ -34,12 +36,18 @@ def extract_audio(video_path: Path, audio_path: Path) -> None:
         print(f"[ingest] Using cached audio: {audio_path}")
         return
 
-    print(f"[ingest] Extracting 16kHz mono WAV...")
+    print("[ingest] Extracting 16kHz mono WAV...")
     subprocess.run([
         "ffmpeg", "-y", "-i", str(video_path),
         "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
         str(audio_path),
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def load_wav_as_float32(audio_path: Path) -> np.ndarray:
+    with wave.open(str(audio_path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
 def transcribe_audio(audio_path: Path, transcript_path: Path) -> dict:
@@ -52,8 +60,10 @@ def transcribe_audio(audio_path: Path, transcript_path: Path) -> dict:
     print(f"[ingest] Loading Whisper '{WHISPER_MODEL}' on {device} ({compute_type})...")
 
     model = WhisperModel(WHISPER_MODEL, device=device, compute_type=compute_type)
+    audio_array = load_wav_as_float32(audio_path)
+
     segments_gen, info = model.transcribe(
-        str(audio_path),
+        audio_array,
         word_timestamps=True,
         vad_filter=True,
     )
