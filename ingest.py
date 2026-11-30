@@ -1,6 +1,7 @@
 import argparse
 import gc
 import json
+import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -9,7 +10,7 @@ import numpy as np
 import torch
 from faster_whisper import WhisperModel
 
-from config import COOKIES_PATH, WHISPER_COMPUTE_TYPE, WHISPER_MODEL, WORK_DIR
+from config import COOKIES_PATH, OUTPUT_DIR, WHISPER_COMPUTE_TYPE, WHISPER_MODEL, WORK_DIR
 
 
 def download_video(url: str, video_path: Path) -> None:
@@ -113,6 +114,12 @@ def run_ingest(url: str, job_id: str) -> Path:
     download_video(url, video_path)
     extract_audio(video_path, audio_path)
     transcribe_audio(audio_path, transcript_path)
+
+    # Auto-sync transcript to Google Drive (or local ./output when not on Colab)
+    drive_job_dir = OUTPUT_DIR / job_id
+    drive_job_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(transcript_path, drive_job_dir / "transcript.json")
+    print(f"[ingest] Synced transcript to {drive_job_dir / 'transcript.json'}")
 
     return job_dir
 
