@@ -1,6 +1,7 @@
 yt-dlp
 faster-whisper
 google-genai
+openai
 pydantic
 opencv-python-headless
 numpy
