@@ -345,12 +345,16 @@ def init_clients(routes: list[tuple[str, str]]) -> dict:
     clients: dict = {}
 
     if "gemini" in providers_needed:
-        clients["gemini"] = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        clients["gemini"] = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"],
+            http_options=types.HttpOptions(timeout=25_000),  # 25s in ms
+        )
 
     if "openrouter" in providers_needed:
         clients["openrouter"] = OpenAI(
             api_key=os.environ["OPENROUTER_API_KEY"],
             base_url="https://openrouter.ai/api/v1",
+            timeout=25.0,
             default_headers={
                 "HTTP-Referer": "https://github.com/hexoramthehacker/Ai-clipper",
                 "X-Title": "Ai-clipper",

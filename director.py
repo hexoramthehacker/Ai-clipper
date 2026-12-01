@@ -2,7 +2,6 @@ import argparse
 import json
 import shutil
 import time
-from pathlib import Path
 from typing import List, Literal, Optional
 
 from google.genai import types
@@ -226,50 +225,52 @@ TIMELINE BLOCKS:
 
 def call_director_llm(routes, clients, base_prompt: str, json_prompt: str) -> tuple[list[SegmentDirection], str]:
     last_error = None
-    for provider, model_name in routes:
+    for idx, (provider, model_name) in enumerate(list(routes)):
         label = f"{provider}:{model_name}"
-        for attempt in range(1, 3):
-            try:
-                if provider == "gemini":
-                    resp = clients["gemini"].models.generate_content(
-                        model=model_name,
-                        contents=base_prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=ClipEditPlan,
-                            temperature=0.25,
-                        ),
-                    )
-                    plan = ClipEditPlan.model_validate_json(resp.text)
-                    return plan.directions, label
-                else:
-                    kwargs = {
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": "Return strictly valid JSON matching the schema."},
-                            {"role": "user", "content": json_prompt},
-                        ],
-                        "temperature": 0.25,
-                        "response_format": {"type": "json_object"},
-                    }
-                    try:
+        print(f"[director] Trying {label}...", flush=True)
+        try:
+            if provider == "gemini":
+                resp = clients["gemini"].models.generate_content(
+                    model=model_name,
+                    contents=base_prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ClipEditPlan,
+                        temperature=0.25,
+                    ),
+                )
+                plan = ClipEditPlan.model_validate_json(resp.text)
+            else:
+                kwargs = {
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": "Return strictly valid JSON matching the schema."},
+                        {"role": "user", "content": json_prompt},
+                    ],
+                    "temperature": 0.25,
+                    "timeout": 25.0,
+                    "response_format": {"type": "json_object"},
+                }
+                try:
+                    resp = clients["openrouter"].chat.completions.create(**kwargs)
+                except Exception as e:
+                    if "response_format" in str(e).lower():
+                        kwargs.pop("response_format", None)
                         resp = clients["openrouter"].chat.completions.create(**kwargs)
-                    except Exception as e:
-                        if "response_format" in str(e).lower():
-                            kwargs.pop("response_format", None)
-                            resp = clients["openrouter"].chat.completions.create(**kwargs)
-                        else:
-                            raise
-                    clean = extract_json_payload(resp.choices[0].message.content or "")
-                    plan = ClipEditPlan.model_validate_json(clean)
-                    return plan.directions, label
-            except Exception as e:
-                last_error = e
-                if any(c in str(e) for c in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")) and attempt == 1:
-                    time.sleep(4)
-                else:
-                    print(f"[director] {label} failed ({str(e)[:80]}...). Next route...")
-                    break
+                    else:
+                        raise
+                clean = extract_json_payload(resp.choices[0].message.content or "")
+                plan = ClipEditPlan.model_validate_json(clean)
+
+            # Pin the working model first so subsequent clips skip dead routes
+            if idx > 0:
+                routes.insert(0, routes.pop(idx))
+            return plan.directions, label
+
+        except Exception as e:
+            last_error = e
+            print(f"[director] {label} skipped ({str(e)[:75]}...)", flush=True)
+
     raise RuntimeError(f"All director routes failed. Last error: {last_error}")
 
 
@@ -376,7 +377,7 @@ def run_director(
     for clip in clips:
         cid = int(clip["clip_id"])
         blocks = segment_clip_timeline(words, float(clip["start_sec"]), float(clip["end_sec"]))
-        print(f"[director] Directing Clip #{cid}: '{clip['title']}' ({len(blocks)} blocks | mode={pace_mode})")
+        print(f"[director] Directing Clip #{cid}: '{clip['title']}' ({len(blocks)} blocks | mode={pace_mode})", flush=True)
 
         base_p = build_director_prompt(clip, blocks, pace_mode, include_schema=False)
         json_p = build_director_prompt(clip, blocks, pace_mode, include_schema=True)
@@ -389,7 +390,7 @@ def run_director(
         zooms = sum(1 for s in edl if s["zoom"] > 1.02 or s["zoom_style"] != "static")
         ramps = sum(1 for s in edl if s["speed"] > 1.05)
 
-        print(f"[director] Clip #{cid} planned via {used}: {orig_dur}s -> {new_dur}s | {zooms} motion beats | {ramps} speed ramps")
+        print(f"[director] Clip #{cid} planned via {used}: {orig_dur}s -> {new_dur}s | {zooms} motion beats | {ramps} speed ramps", flush=True)
         full_plan["clips"][str(cid)] = {
             "clip_id": cid,
             "pace_mode": pace_mode,
@@ -397,13 +398,13 @@ def run_director(
             "edited_duration": new_dur,
             "segments": edl,
         }
-        time.sleep(1.5)
+        time.sleep(1.0)
 
     plan_path.write_text(json.dumps(full_plan, indent=2, ensure_ascii=False), encoding="utf-8")
     export_dir = OUTPUT_DIR / job_id
     export_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(plan_path, export_dir / "edit_plan.json")
-    print(f"\n[director] Saved edit plan -> {plan_path}")
+    print(f"\n[director] Saved edit plan -> {plan_path}", flush=True)
     return full_plan
 
 
