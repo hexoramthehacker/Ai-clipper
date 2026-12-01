@@ -111,7 +111,7 @@ def _detect_primary_face_x(
     src_w: int,
     crop_w: int,
     yunet: Optional[object],
-    haar: Optional[cv2.CascadeClassifier],
+    haar: Optional[object],
 ) -> Optional[int]:
     max_x = max(0, src_w - crop_w)
     inv_scale = 1.0 / scale if scale < 1.0 else 1.0
@@ -179,11 +179,13 @@ def detect_crop_segments(
                 top_k=20,
             )
         except Exception as e:
-            print(f"[studio] YuNet init failed ({e}); falling back to Haar cascade.")
+            print(f"[studio] YuNet init failed ({e}); checking legacy fallback...")
 
-    if yunet is None:
+    if yunet is None and hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
         cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         haar = cv2.CascadeClassifier(cascade_path)
+    elif yunet is None:
+        print("[studio] No face detector available; defaulting to centered 9:16 crop.")
 
     cap = cv2.VideoCapture(str(video_path))
     duration = max(0.1, end_sec - start_sec)
@@ -454,7 +456,6 @@ def _build_zoom_filter(zoom: float, zoom_style: str, out_dur: float) -> Optional
     """Return FFmpeg video filter implementing snap_in, punch_in, or slow_push on a 1080x1920 frame."""
     if zoom_style == "snap_in":
         z_target = max(1.12, min(1.20, zoom))
-        # Fast 0.33s (10-frame) quadratic ease-out zoom burst anchored at face height (42%)
         z_expr = f"1+{z_target - 1:.4f}*(1-(1-min(on/10,1))*(1-min(on/10,1)))"
         return (
             f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='(ih*0.42)-(ih/zoom*0.42)'"
@@ -538,7 +539,6 @@ def _render_edl_segment(
         af_parts = []
         if speed > 1.01:
             af_parts.append(f"atempo={speed:.4f}")
-        # Subtle 10ms edge fade prevents clicks on jump cuts
         if out_dur > 0.08:
             fade_out_t = max(0.0, out_dur - 0.01)
             af_parts.append(f"afade=t=in:st=0:d=0.01,afade=t=out:st={fade_out_t:.3f}:d=0.01")
@@ -697,7 +697,6 @@ def render_clip(
             fc_parts: list[str] = []
 
             if audio_continuous:
-                # Keep original uncut audio track (zero music glitches)
                 v_in = "".join(f"[{i}:v]" for i in range(n_segs))
                 fc_parts.append(f"{v_in}concat=n={n_segs}:v=1:a=0[vcat]")
                 inputs.append([
@@ -713,14 +712,12 @@ def render_clip(
                 fc_parts.append(f"{av_in}concat=n={n_segs}:v=1:a=1[vcat][abase]")
                 next_input_idx = n_segs
 
-            # Video post-chain (captions + hook banner)
             if sub_filter:
                 fc_parts.append(f"[vcat]{sub_filter}[vout]")
                 v_map = "[vout]"
             else:
                 v_map = "[vcat]"
 
-            # Optional SFX cue overlay from assets/sfx/
             sfx_labels: list[str] = []
             for seg in edl_segments:
                 sfx_file = find_sfx_file(str(seg.get("sfx", "none")))
