@@ -1,23 +1,25 @@
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import time
+import wave
 import zipfile
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
+import numpy as np
 import requests
 from faster_whisper import WhisperModel
 
 from config import WORK_DIR
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
-DEFAULT_COOKIES_PATH = WORK_DIR.parent / "assets" / "youtube_cookies.txt"
+ASSETS_DIR = WORK_DIR.parent / "assets"
+DEFAULT_COOKIES_PATH = ASSETS_DIR / "youtube_cookies.txt"
 
 
 def _ensure_deno_in_path() -> Optional[str]:
@@ -26,6 +28,21 @@ def _ensure_deno_in_path() -> Optional[str]:
     if deno_bin.exists() and str(deno_bin) not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{deno_bin}:{os.environ.get('PATH', '')}"
     return shutil.which("deno")
+
+
+def _resolve_cookies_file() -> Optional[Path]:
+    """Find YouTube cookies from env override or Drive assets folder."""
+    env_override = os.environ.get("YT_COOKIES_PATH")
+    candidates = [
+        Path(env_override) if env_override else None,
+        DEFAULT_COOKIES_PATH,
+        ASSETS_DIR / "youtube.com_cookies.txt",
+        ASSETS_DIR / "www.youtube.com_cookies.txt",
+    ]
+    for path in candidates:
+        if path and path.exists() and path.stat().st_size > 100:
+            return path
+    return None
 
 
 def _find_largest_video(root_dir: Path) -> Optional[Path]:
@@ -172,7 +189,6 @@ def _download_via_selenium(url: str, tmp_dir: Path, password: Optional[str] = No
                 pw_inputs[0].send_keys(Keys.RETURN)
                 time.sleep(5)
 
-        # Look for a direct <video> / <source> stream URL first
         media_urls = driver.execute_script(
             """
             const urls = [];
@@ -196,7 +212,6 @@ def _download_via_selenium(url: str, tmp_dir: Path, password: Optional[str] = No
                 except Exception:
                     continue
 
-        # Otherwise click any visible Download button and wait
         for selector in [
             "button[aria-label*='Download' i]",
             "a[download]",
@@ -211,7 +226,6 @@ def _download_via_selenium(url: str, tmp_dir: Path, password: Optional[str] = No
                     except Exception:
                         continue
 
-        # Wait up to 90s for browser download to finish
         for _ in range(45):
             time.sleep(2)
             in_progress = list(tmp_dir.glob("*.crdownload"))
@@ -235,19 +249,17 @@ def _download_yt_dlp(url: str, tmp_dir: Path, password: Optional[str] = None) ->
         "-o", out_tmpl,
     ]
 
-    # Enable Deno JS runtime automatically if available
     if _ensure_deno_in_path():
         cmd.extend(["--js-runtimes", "deno"])
 
-    # Copy Drive cookies into /tmp so yt-dlp never corrupts the master file
-    cookies_src = Path(os.environ.get("YT_COOKIES_PATH", str(DEFAULT_COOKIES_PATH)))
-    if cookies_src.exists() and cookies_src.stat().st_size > 100:
+    cookies_src = _resolve_cookies_file()
+    if cookies_src is not None:
         tmp_cookies = tmp_dir / "yt_cookies.txt"
         shutil.copy2(cookies_src, tmp_cookies)
         cmd.extend(["--cookies", str(tmp_cookies)])
         print(f"[ingest] Loaded YouTube cookies from {cookies_src}")
     elif "youtube.com" in url or "youtu.be" in url:
-        print(f"[ingest] No cookies file at {cookies_src} (optional unless YouTube asks to sign in).")
+        print(f"[ingest] No cookies file at {DEFAULT_COOKIES_PATH} (optional unless YouTube asks to sign in).")
 
     if password:
         cmd.extend(["--video-password", password])
@@ -256,10 +268,10 @@ def _download_yt_dlp(url: str, tmp_dir: Path, password: Optional[str] = None) ->
 
     res = subprocess.run(cmd)
     if res.returncode != 0:
-        if ("youtube.com" in url or "youtu.be" in url) and not cookies_src.exists():
+        if ("youtube.com" in url or "youtu.be" in url) and cookies_src is None:
             print(
                 f"\n[ingest] TIP: YouTube blocked Colab's IP. Export cookies from a secondary account "
-                f"and upload them to:\n  {cookies_src}\n"
+                f"and upload them to:\n  {DEFAULT_COOKIES_PATH}\n"
             )
         raise subprocess.CalledProcessError(res.returncode, cmd)
 
@@ -316,7 +328,7 @@ def transcribe_video(
     transcript_path: Path,
     model_size: str = "base",
 ) -> dict:
-    """Extract 16kHz mono WAV to local /tmp and transcribe with word-level timestamps."""
+    """Extract 16kHz mono WAV to local /tmp and transcribe via NumPy (bypasses PyAV)."""
     device, compute_type = _detect_whisper_device()
     print(f"[ingest] Transcribing with faster-whisper ({model_size} | {device}/{compute_type})...")
 
@@ -335,9 +347,16 @@ def transcribe_video(
             check=True,
         )
 
+        # Decode 16kHz mono PCM directly to float32 NumPy array so faster-whisper skips PyAV
+        with wave.open(str(wav_path), "rb") as wf:
+            audio_np = (
+                np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+                / 32768.0
+            )
+
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
         seg_iter, info = model.transcribe(
-            str(wav_path),
+            audio_np,
             word_timestamps=True,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400},
