@@ -3,7 +3,7 @@ faster-whisper
 google-genai
 openai
 pydantic
-opencv-python-headless
+opencv-python
 numpy
 gdown
 requests
