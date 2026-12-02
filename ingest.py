@@ -311,16 +311,18 @@ def download_video(url: str, video_path: Path, password: Optional[str] = None) -
 
         return _normalize_to_mp4(raw_video, video_path)
 
-
 def _detect_whisper_device() -> tuple[str, str]:
-    """Return (device, compute_type) for faster-whisper."""
-    try:
-        import ctranslate2
-        if ctranslate2.get_cuda_device_count() > 0:
-            return "cuda", "float16"
-    except Exception:
-        pass
-    return "cpu", "int8"
+        """Return (device, compute_type) for faster-whisper, verifying CUDA 12 libs first."""
+        try:
+            import ctypes
+            import ctranslate2
+
+            if ctranslate2.get_cuda_device_count() > 0:
+                ctypes.CDLL("libcublas.so.12")
+                return "cuda", "float16"
+        except Exception as e:
+            print(f"[ingest] CUDA detected but libcublas.so.12 unavailable ({e}); falling back to CPU.")
+        return "cpu", "int8"
 
 
 def transcribe_video(
