@@ -1,10 +1,10 @@
 import argparse
+import ctypes
 import json
 import os
 import shutil
 import subprocess
 import tempfile
-import time
 import wave
 import zipfile
 from pathlib import Path
@@ -155,87 +155,153 @@ def _download_dropbox(url: str, tmp_dir: Path) -> Path:
     return mp4_path
 
 
-def _download_via_selenium(url: str, tmp_dir: Path, password: Optional[str] = None) -> Path:
-    """Headless browser fallback for password-protected portals (Frame.io / MediaSilo / WeTransfer)."""
-    from selenium import webdriver
-    from selenium.webdriver.chrome.options import Options
-    from selenium.webdriver.common.by import By
-    from selenium.webdriver.common.keys import Keys
-
-    print("[ingest] Using headless browser fallback for portal link...")
-    opts = Options()
-    opts.add_argument("--headless=new")
-    opts.add_argument("--no-sandbox")
-    opts.add_argument("--disable-dev-shm-usage")
-    opts.add_experimental_option(
-        "prefs",
-        {
-            "download.default_directory": str(tmp_dir),
-            "download.prompt_for_download": False,
-            "safebrowsing.enabled": True,
-        },
-    )
-
-    driver = webdriver.Chrome(options=opts)
-    try:
-        driver.set_page_load_timeout(45)
-        driver.get(url)
-        time.sleep(4)
-
-        if password:
-            pw_inputs = driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
-            if pw_inputs:
-                pw_inputs[0].send_keys(password)
-                pw_inputs[0].send_keys(Keys.RETURN)
-                time.sleep(5)
-
-        media_urls = driver.execute_script(
-            """
-            const urls = [];
-            document.querySelectorAll('video, source, a').forEach(el => {
-                const src = el.currentSrc || el.src || el.href || '';
-                if (src && (src.includes('.mp4') || src.includes('.mov') || src.includes('download'))) {
-                    urls.push(src);
-                }
-            });
-            return urls;
-            """
-        )
-
-        for candidate in media_urls or []:
-            if candidate.startswith("http"):
-                try:
-                    out = tmp_dir / "portal_video.mp4"
-                    _stream_download(candidate, out)
-                    if out.stat().st_size > 500_000:
-                        return out
-                except Exception:
+def _extract_media_urls_from_json(data, found: list[tuple[int, str]]) -> None:
+    """Recursively pull direct MP4/MOV/M3U8 URLs from Frame.io / portal API JSON."""
+    if isinstance(data, dict):
+        for k, v in data.items():
+            kl = str(k).lower()
+            if isinstance(v, str) and v.startswith("http"):
+                vl = v.lower()
+                if any(bad in vl for bad in (".jpg", ".jpeg", ".png", ".webp", "thumb", "sprite", "storyboard", ".vtt")):
                     continue
+                if ".mp4" in vl or ".mov" in vl or "download" in kl or "original" in kl:
+                    prio = 1 if any(tag in kl for tag in ("original", "download", "1080", "high")) else 2
+                    found.append((prio, v))
+                elif ".m3u8" in vl or "hls" in kl:
+                    found.append((3, v))
+            else:
+                _extract_media_urls_from_json(v, found)
+    elif isinstance(data, list):
+        for item in data:
+            _extract_media_urls_from_json(item, found)
 
-        for selector in [
-            "button[aria-label*='Download' i]",
-            "a[download]",
-            "button:not([disabled])",
-        ]:
-            for el in driver.find_elements(By.CSS_SELECTOR, selector):
-                txt = (el.text or el.get_attribute("aria-label") or "").lower()
-                if "download" in txt:
+
+def _download_via_playwright(url: str, tmp_dir: Path, password: Optional[str] = None) -> Path:
+    """Headless Chromium fallback (Playwright) that intercepts Frame.io V4 / portal video streams."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        raise RuntimeError(
+            "Playwright not installed. Run:\n"
+            "  pip install playwright && playwright install --with-deps chromium"
+        ) from e
+
+    print("[ingest] Using Playwright Chromium fallback for portal link...")
+    captured: list[tuple[int, str]] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(
+            accept_downloads=True,
+            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        )
+        page = context.new_page()
+
+        def handle_response(resp) -> None:
+            r_url = resp.url
+            r_low = r_url.lower()
+            ctype = (resp.headers.get("content-type") or "").lower()
+
+            if any(bad in r_low for bad in (".jpg", ".png", ".webp", "thumb", "sprite", ".vtt")):
+                return
+            if "video/" in ctype or ".mp4" in r_low or ".mov" in r_low:
+                captured.append((1, r_url))
+            elif ".m3u8" in r_low or "mpegurl" in ctype:
+                captured.append((3, r_url))
+            elif "json" in ctype and any(h in r_low for h in ("frame.io", "adobe", "mediasilo", "wetransfer")):
+                try:
+                    _extract_media_urls_from_json(resp.json(), captured)
+                except Exception:
+                    pass
+
+        page.on("response", handle_response)
+
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            page.wait_for_timeout(5000)
+
+            if password:
+                pw = page.locator("input[type='password']").first
+                if pw.count() > 0:
+                    pw.fill(password)
+                    pw.press("Enter")
+                    page.wait_for_timeout(5000)
+
+            # Click play if present to trigger signed media/HLS requests
+            for play_sel in ("button[aria-label*='Play' i]", "video", "[data-testid*='play' i]"):
+                loc = page.locator(play_sel).first
+                if loc.count() > 0:
                     try:
-                        el.click()
+                        loc.click(timeout=2000)
+                        page.wait_for_timeout(3000)
                         break
                     except Exception:
-                        continue
+                        pass
 
-        for _ in range(45):
-            time.sleep(2)
-            in_progress = list(tmp_dir.glob("*.crdownload"))
-            found = _find_largest_video(tmp_dir)
-            if found and not in_progress:
-                return found
+            # Try clicking an explicit Download button first (gives original quality MP4)
+            for dl_sel in (
+                "button[aria-label*='Download' i]",
+                "a[download]",
+                "button:has-text('Download')",
+            ):
+                loc = page.locator(dl_sel).first
+                if loc.count() > 0:
+                    try:
+                        with page.expect_download(timeout=15_000) as dl_info:
+                            loc.click(timeout=3000)
+                        dl = dl_info.value
+                        dl_dest = tmp_dir / (dl.suggested_filename or "portal_download.mp4")
+                        dl.save_as(str(dl_dest))
+                        found = _find_largest_video(tmp_dir)
+                        if found:
+                            return found
+                    except Exception:
+                        pass
 
-        raise RuntimeError("Could not extract a downloadable video from the portal page.")
-    finally:
-        driver.quit()
+            # Inspect DOM <video>/<source> elements as an extra source
+            dom_urls = page.evaluate(
+                """() => Array.from(document.querySelectorAll('video, source'))
+                .map(el => el.currentSrc || el.src || '').filter(u => u.startsWith('http'))"""
+            )
+            for u in dom_urls or []:
+                captured.append((2, u))
+        finally:
+            browser.close()
+
+    seen = set()
+    ordered = []
+    for prio, u in sorted(captured, key=lambda x: x[0]):
+        if u not in seen:
+            seen.add(u)
+            ordered.append(u)
+
+    print(f"[ingest] Intercepted {len(ordered)} media candidate(s) from portal.")
+    for media_url in ordered:
+        try:
+            if ".m3u8" in media_url.lower():
+                out_mp4 = tmp_dir / "portal_hls.mp4"
+                cmd = [
+                    "yt-dlp",
+                    "-f", "bestvideo[height<=1080]+bestaudio/best",
+                    "--merge-output-format", "mp4",
+                    "--add-header", f"Referer:{url}",
+                    "-o", str(out_mp4),
+                    media_url,
+                ]
+                if subprocess.run(cmd).returncode == 0 and out_mp4.exists() and out_mp4.stat().st_size > 500_000:
+                    return out_mp4
+            else:
+                out_mp4 = tmp_dir / "portal_direct.mp4"
+                _stream_download(media_url, out_mp4, headers={"Referer": url})
+                if out_mp4.exists() and out_mp4.stat().st_size > 500_000:
+                    return out_mp4
+        except Exception as e:
+            print(f"[ingest] Candidate skipped ({str(e)[:70]}...)")
+
+    raise RuntimeError("Could not download video from portal link (downloads may be restricted or require login).")
 
 
 def _download_yt_dlp(url: str, tmp_dir: Path, password: Optional[str] = None) -> Path:
@@ -252,13 +318,14 @@ def _download_yt_dlp(url: str, tmp_dir: Path, password: Optional[str] = None) ->
     if _ensure_deno_in_path():
         cmd.extend(["--js-runtimes", "deno"])
 
-    cookies_src = _resolve_cookies_file()
+    is_youtube = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+    cookies_src = _resolve_cookies_file() if is_youtube else None
     if cookies_src is not None:
         tmp_cookies = tmp_dir / "yt_cookies.txt"
         shutil.copy2(cookies_src, tmp_cookies)
         cmd.extend(["--cookies", str(tmp_cookies)])
         print(f"[ingest] Loaded YouTube cookies from {cookies_src}")
-    elif "youtube.com" in url or "youtu.be" in url:
+    elif is_youtube:
         print(f"[ingest] No cookies file at {DEFAULT_COOKIES_PATH} (optional unless YouTube asks to sign in).")
 
     if password:
@@ -268,7 +335,7 @@ def _download_yt_dlp(url: str, tmp_dir: Path, password: Optional[str] = None) ->
 
     res = subprocess.run(cmd)
     if res.returncode != 0:
-        if ("youtube.com" in url or "youtu.be" in url) and cookies_src is None:
+        if is_youtube and cookies_src is None:
             print(
                 f"\n[ingest] TIP: YouTube blocked Colab's IP. Export cookies from a secondary account "
                 f"and upload them to:\n  {DEFAULT_COOKIES_PATH}\n"
@@ -304,25 +371,25 @@ def download_video(url: str, video_path: Path, password: Optional[str] = None) -
             try:
                 raw_video = _download_yt_dlp(url, tmp_dir, password=password)
             except Exception as e:
-                print(f"[ingest] yt-dlp could not handle portal link ({e}); switching to headless browser...")
-                raw_video = _download_via_selenium(url, tmp_dir, password=password)
+                print(f"[ingest] yt-dlp could not handle portal link ({e}); switching to Playwright...")
+                raw_video = _download_via_playwright(url, tmp_dir, password=password)
         else:
             raw_video = _download_yt_dlp(url, tmp_dir, password=password)
 
         return _normalize_to_mp4(raw_video, video_path)
 
-def _detect_whisper_device() -> tuple[str, str]:
-        """Return (device, compute_type) for faster-whisper, verifying CUDA 12 libs first."""
-        try:
-            import ctypes
-            import ctranslate2
 
-            if ctranslate2.get_cuda_device_count() > 0:
-                ctypes.CDLL("libcublas.so.12")
-                return "cuda", "float16"
-        except Exception as e:
-            print(f"[ingest] CUDA detected but libcublas.so.12 unavailable ({e}); falling back to CPU.")
-        return "cpu", "int8"
+def _detect_whisper_device() -> tuple[str, str]:
+    """Return (device, compute_type) for faster-whisper, verifying CUDA 12 libs first."""
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            ctypes.CDLL("libcublas.so.12")
+            return "cuda", "float16"
+    except Exception as e:
+        print(f"[ingest] CUDA unavailable or missing libcublas.so.12 ({e}); using CPU.")
+    return "cpu", "int8"
 
 
 def transcribe_video(

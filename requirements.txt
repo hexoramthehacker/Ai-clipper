@@ -7,4 +7,4 @@ opencv-python
 numpy
 gdown
 requests
-selenium
+playwright
